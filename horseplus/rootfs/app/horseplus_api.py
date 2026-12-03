@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 _LOGGER = logging.getLogger(__name__)
 
 BASE_URL = "https://my.horseplus.app"
-APP_VERSION = "bea321f2f9eb8ad8f7f32d8696c967584987fbf7"
+# X-APP-VERSION from the public web app bundle (my.horseplus.app, 2026-11-30).
+APP_VERSION = "84feabfdc27d8546ff0ac546cc51549836d3057b"
 
 
 class HorsePlusAPI:
@@ -46,12 +47,7 @@ class HorsePlusAPI:
         response.raise_for_status()
 
         data = response.json()
-        self.user_data = data.get("user", {})
-
-        # Multi-farm accounts require personId (distinct from userId) on several
-        # newer endpoints. Capture it from the top-level "person" object if present.
-        if "person" in data:
-            self.user_data["personId"] = data["person"].get("id")
+        self.user_data = self._user_from_login(data)
 
         if "Authorization" in response.headers:
             self.session.headers["Authorization"] = response.headers["Authorization"]
@@ -63,6 +59,97 @@ class HorsePlusAPI:
             self.user_data.get("farm", {}).get("name"),
         )
         return data
+
+    @staticmethod
+    def _user_from_login(data: Any) -> Dict[str, Any]:
+        """Map legacy and current login payloads onto the fields this client reads.
+
+        The web app shipped 2026-11-30 (bundle index-CugGSScU.js) no longer
+        returns a top-level user with an ``id`` key. It returns::
+
+            {"authentication": {
+                "user": {"userId", "personId", "displayName", ...},
+                "selectedFarm": {"farmId", "facilities", "alias", ...},
+                "availableHorses": {"own": [...], "shared": [...]}
+            }}
+
+        Older responses used ``user.id``, ``user.farm.id``, and a sibling
+        ``person.id``. Reading either shape with ``["id"]`` is what surfaced
+        as Telegram ``'id'`` (KeyError) during automatic booking.
+        """
+        if not isinstance(data, dict):
+            return {}
+
+        auth = data.get("authentication")
+        if not isinstance(auth, dict):
+            auth = data
+
+        source = auth.get("user") if isinstance(auth.get("user"), dict) else None
+        if source is None and isinstance(data.get("user"), dict):
+            source = data["user"]
+        user = dict(source or {})
+
+        user_id = user.get("id") or user.get("userId")
+        if user_id and "id" not in user:
+            user["id"] = user_id
+
+        if not user.get("personId"):
+            person = auth.get("person") if isinstance(auth.get("person"), dict) else None
+            if person is None and isinstance(data.get("person"), dict):
+                person = data["person"]
+            if isinstance(person, dict):
+                user["personId"] = person.get("personId") or person.get("id")
+
+        selected = auth.get("selectedFarm") if isinstance(auth.get("selectedFarm"), dict) else None
+        farm = user.get("farm") if isinstance(user.get("farm"), dict) else None
+        if isinstance(selected, dict) and (selected.get("farmId") or selected.get("id")):
+            farm = dict(selected)
+        elif isinstance(farm, dict):
+            farm = dict(farm)
+        if isinstance(farm, dict):
+            if not farm.get("id") and farm.get("farmId"):
+                farm["id"] = farm["farmId"]
+            if not farm.get("name") and farm.get("alias"):
+                farm["name"] = farm["alias"]
+            user["farm"] = farm
+
+        horses = auth.get("availableHorses")
+        if isinstance(horses, dict):
+            user["availableHorses"] = horses
+
+        if not isinstance(user.get("name"), dict) and user.get("displayName"):
+            parts = str(user["displayName"]).split(" ", 1)
+            user["name"] = {
+                "firstName": parts[0],
+                "lastName": parts[1] if len(parts) > 1 else "",
+            }
+        return user
+
+    def _identity(self) -> Dict[str, str]:
+        """userId, personId, and farmId required by current command payloads.
+
+        Accepts the normalized login shape and a raw payload that only has
+        ``userId`` / ``farmId``, so a missing legacy ``id`` key cannot raise
+        KeyError('id').
+        """
+        user = self.user_data or {}
+        user_id = user.get("id") or user.get("userId")
+        person_id = user.get("personId") or user_id
+        farm = user.get("farm") if isinstance(user.get("farm"), dict) else {}
+        farm_id = farm.get("id") or farm.get("farmId")
+        if not user_id or not person_id or not farm_id:
+            missing = []
+            if not user_id:
+                missing.append("user id")
+            if not person_id:
+                missing.append("person id")
+            if not farm_id:
+                missing.append("farm id")
+            raise RuntimeError(
+                "HorsePlus login response has no " + ", ".join(missing)
+                + ". The account payload no longer includes an 'id' field."
+            )
+        return {"userId": user_id, "personId": person_id, "farmId": farm_id}
 
     def ensure_logged_in(self) -> bool:
         """Login if not already authenticated. Returns True on success."""
@@ -138,18 +225,22 @@ class HorsePlusAPI:
         return self.user_data.get("farm", {}).get("facilities", [])
 
     def get_horses(self) -> List[Dict]:
+        # Current login embeds horses; the old query is absent from the web app.
+        horses = (self.user_data or {}).get("availableHorses")
+        if isinstance(horses, dict):
+            return list(horses.get("own") or []) + list(horses.get("shared") or [])
+        identity = self._identity()
         data = self._post("/api/horse-management/get-available-horses-query", {
-            "userId": self.user_data["id"],
-            "farmId": self.user_data["farm"]["id"],
+            "userId": identity["userId"],
+            "farmId": identity["farmId"],
         })
         return data.get("own", []) + data.get("shared", [])
 
     def get_activity_types(self) -> List[Dict]:
-        return self._post("/api/facility-reservations/get-preferred-intervals-query", {
-            "userId": self.user_data["id"],
-            "personId": self.user_data.get("personId", self.user_data["id"]),
-            "farmId": self.user_data["farm"]["id"],
-        })
+        return self._post(
+            "/api/facility-reservations/get-preferred-intervals-query",
+            self._identity(),
+        )
 
     def get_facility_activities(self, facility_id: str) -> List[Dict]:
         """Return activities observed in recent bookings for this facility."""
@@ -173,9 +264,7 @@ class HorsePlusAPI:
         return self._post("/api/facilities/get-calendar-events-for-facility-query", {
             "facilityId": facility_id,
             "momentRange": {"start": date_from, "end": date_to},
-            "userId": self.user_data["id"],
-            "personId": self.user_data.get("personId", self.user_data["id"]),
-            "farmId": self.user_data["farm"]["id"],
+            **self._identity(),
         })
 
     def get_appointments_for_month(self, year: int, month: int) -> List[Dict]:
@@ -186,9 +275,7 @@ class HorsePlusAPI:
                 "start": start.isoformat() + "Z",
                 "end": end.isoformat() + "Z",
             },
-            "userId": self.user_data["id"],
-            "personId": self.user_data.get("personId", self.user_data["id"]),
-            "farmId": self.user_data["farm"]["id"],
+            **self._identity(),
         })
 
     def check_availability(self, facility_id: str, start_iso: str, end_iso: str) -> Dict:
@@ -200,24 +287,62 @@ class HorsePlusAPI:
 
         conflicts = []
         for event in events:
-            ef = event.get("from", "").replace(".000000", ".000")
-            et = event.get("to", "").replace(".000000", ".000")
-            if not ef or not et:
+            if not isinstance(event, dict):
                 continue
-            ef_dt = datetime.fromisoformat(ef)
-            et_dt = datetime.fromisoformat(et)
+            ef, et = self._event_bounds(event)
+            ef_dt = self._parse_api_datetime(ef)
+            et_dt = self._parse_api_datetime(et)
+            if ef_dt is None or et_dt is None:
+                continue
             if not (end_dt <= ef_dt or start_dt >= et_dt):
-                details = event
                 ctype = event.get("type", "")
                 if ctype == "FACILITY_BLOCKER":
-                    desc = f"Blocked: {details.get('comment', 'Maintenance')}"
+                    desc = f"Blocked: {event.get('comment', 'Maintenance')}"
                 elif ctype == "FACILITY_RESERVATION":
-                    horse = details.get("horse", {}).get("name", "Unknown")
+                    horse = self._event_horse_name(event)
                     desc = f"Already booked by '{horse}'"
                 else:
                     desc = ctype
                 conflicts.append(desc)
         return {"available": not conflicts, "conflicts": conflicts}
+
+    @staticmethod
+    def _event_bounds(event: Dict) -> tuple:
+        """Start/end strings for a facility calendar event.
+
+        The current web app reads ``momentRange.start`` / ``momentRange.end``.
+        Older captures used top-level ``from`` / ``to``.
+        """
+        moment = event.get("momentRange")
+        if not isinstance(moment, dict):
+            reservation = event.get("facilityReservation")
+            if isinstance(reservation, dict):
+                moment = reservation.get("momentRange")
+        if isinstance(moment, dict) and (moment.get("start") or moment.get("end")):
+            return moment.get("start") or "", moment.get("end") or ""
+        return event.get("from") or "", event.get("to") or ""
+
+    @staticmethod
+    def _event_horse_name(event: Dict) -> str:
+        if event.get("horseName"):
+            return event["horseName"]
+        horse = event.get("horse")
+        if isinstance(horse, dict) and horse.get("name"):
+            return horse["name"]
+        reservation = event.get("facilityReservation")
+        if isinstance(reservation, dict) and reservation.get("horseName"):
+            return reservation["horseName"]
+        return "Unknown"
+
+    @staticmethod
+    def _parse_api_datetime(value: Any):
+        if not isinstance(value, str) or not value:
+            return None
+        normalized = value.replace(".000000", ".000").replace("Z", "+00:00")
+        try:
+            return datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
 
     def book_facility(
         self,
@@ -253,13 +378,16 @@ class HorsePlusAPI:
             "horseId": horse_id,
             "momentRange": {"start": start_iso, "end": end_iso},
             "comment": comment,
-            "userId": self.user_data["id"],
-            "personId": self.user_data.get("personId", self.user_data["id"]),
-            "farmId": self.user_data["farm"]["id"],
+            # The current reserve dialog always sends this. A trial run is a
+            # separate call; a real booking is isTrialRun false.
+            "isTrialRun": False,
+            **self._identity(),
         }
         try:
             result = self._post("/api/facility-reservations/reserve-facility-command", payload)
             _LOGGER.info("Booking successful: %s → %s", start_iso, end_iso)
+            if not isinstance(result, dict):
+                return {"success": True}
             return {"success": True, **result}
         except requests.HTTPError as exc:
             try:
@@ -273,10 +401,11 @@ class HorsePlusAPI:
             return {"success": False, "error": str(exc)}
 
     def cancel_reservation(self, reservation_id: str) -> Dict:
+        identity = self._identity()
         payload = {
             "facilityReservationId": reservation_id,
-            "userId": self.user_data["id"],
-            "farmId": self.user_data["farm"]["id"],
+            "userId": identity["userId"],
+            "farmId": identity["farmId"],
         }
         for endpoint in [
             "/api/facility-reservation/cancel-facility-reservation-command",

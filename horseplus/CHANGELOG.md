@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7
+
+- Fix automatic booking failing with `'id'` after HorsePlus stopped returning `user.id` and `farm.id`. Login now reads `authentication.user.userId`, `personId`, and `selectedFarm.farmId`.
+- Treat facility-calendar conflicts that use `momentRange` as occupied, and send `isTrialRun: false` on reserve, matching the current web app.
+- Read horses embedded in the login payload, and show dashboard appointments that use `momentRange` instead of `timeFrame`.
+- Update the HorsePlus app-version header to the current public web app build.
+
 ## 1.0.6
 
 - Fix booking, facility calendar, and appointments requests for the current HorsePlus API using `momentRange.start` and `momentRange.end`.

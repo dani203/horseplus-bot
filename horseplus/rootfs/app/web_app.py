@@ -35,6 +35,30 @@ def _require_api():
         abort(503, description="Not connected to HorsePlus. Check credentials in add-on Configuration.")
 
 
+def _appointment_bounds(appt: dict):
+    """Start/end strings for a dashboard appointment.
+
+    Current responses put the interval on ``momentRange`` (and on the nested
+    facility reservation). Older responses used ``timeFrame.momentFrom/momentTo``.
+    """
+    res = appt.get("facilityReservation") if isinstance(appt.get("facilityReservation"), dict) else {}
+    for source in (res.get("momentRange"), appt.get("momentRange")):
+        if isinstance(source, dict) and source.get("start") and source.get("end"):
+            return source["start"], source["end"]
+    tf = res.get("timeFrame") if isinstance(res.get("timeFrame"), dict) else {}
+    return tf.get("momentFrom", ""), tf.get("momentTo", "")
+
+
+def _appointment_horse(appt: dict) -> str:
+    res = appt.get("facilityReservation") if isinstance(appt.get("facilityReservation"), dict) else {}
+    if res.get("horseName"):
+        return res["horseName"]
+    horse = appt.get("horse")
+    if isinstance(horse, dict):
+        return horse.get("name", "")
+    return ""
+
+
 # ── Status & meta ───────────────────────────────────────────────────────────────
 
 @app.route("/api/status")
@@ -90,9 +114,7 @@ def bookings():
             for appt in appts:
                 if appt.get("type") == "FACILITY_RESERVATION":
                     res = appt.get("facilityReservation", {})
-                    tf = res.get("timeFrame", {})
-                    start_raw = tf.get("momentFrom", "")
-                    end_raw = tf.get("momentTo", "")
+                    start_raw, end_raw = _appointment_bounds(appt)
                     try:
                         start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00")).astimezone(tz)
                         end_dt = datetime.fromisoformat(end_raw.replace("Z", "+00:00")).astimezone(tz)
@@ -102,14 +124,14 @@ def bookings():
                         continue  # skip past bookings
                     fid = res.get("facilityId", "")
                     results.append({
-                        "id": res.get("facilityReservationId", ""),
-                        "facility": facilities_map.get(fid, fid),
+                        "id": res.get("facilityReservationId") or res.get("id") or "",
+                        "facility": res.get("facilityName") or facilities_map.get(fid, fid),
                         "facility_id": fid,
                         "start": start_dt.isoformat(),
                         "end": end_dt.isoformat(),
                         "start_display": start_dt.strftime("%a %d.%m.%Y %H:%M"),
                         "end_display": end_dt.strftime("%H:%M"),
-                        "horse": appt.get("horse", {}).get("name", ""),
+                        "horse": _appointment_horse(appt),
                     })
         except Exception as exc:
             _LOGGER.warning("Could not fetch bookings for %d/%d: %s", year, month, exc)
@@ -241,20 +263,20 @@ def calendar():
     for appt in appts:
         if appt.get("type") == "FACILITY_RESERVATION":
             res = appt.get("facilityReservation", {})
-            tf = res.get("timeFrame", {})
+            start_raw, end_raw = _appointment_bounds(appt)
             try:
-                start_dt = datetime.fromisoformat(tf["momentFrom"].replace("Z", "+00:00")).astimezone(tz)
-                end_dt = datetime.fromisoformat(tf["momentTo"].replace("Z", "+00:00")).astimezone(tz)
+                start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00")).astimezone(tz)
+                end_dt = datetime.fromisoformat(end_raw.replace("Z", "+00:00")).astimezone(tz)
             except Exception:
                 continue
             fid = res.get("facilityId", "")
             events.append({
-                "id": res.get("facilityReservationId", ""),
-                "facility": facilities_map.get(fid, fid),
+                "id": res.get("facilityReservationId") or res.get("id") or "",
+                "facility": res.get("facilityName") or facilities_map.get(fid, fid),
                 "day": start_dt.day,
                 "start_time": start_dt.strftime("%H:%M"),
                 "end_time": end_dt.strftime("%H:%M"),
-                "horse": appt.get("horse", {}).get("name", ""),
+                "horse": _appointment_horse(appt),
             })
     return jsonify({"year": year, "month": month, "events": events})
 

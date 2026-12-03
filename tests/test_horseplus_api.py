@@ -1,7 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -48,6 +48,7 @@ class HorsePlusAPIContractTests(unittest.TestCase):
             "horseId": "horse-id",
             "momentRange": {"start": self.start, "end": self.end},
             "comment": None,
+            "isTrialRun": False,
             **self.identity,
         })
 
@@ -88,8 +89,110 @@ class HorsePlusAPIContractTests(unittest.TestCase):
         self.assertEqual(self.api.session.post.call_count, 1)
 
     def test_app_version_matches_browser(self):
-        self.assertEqual(APP_VERSION, "bea321f2f9eb8ad8f7f32d8696c967584987fbf7")
+        self.assertEqual(APP_VERSION, "84feabfdc27d8546ff0ac546cc51549836d3057b")
         self.assertEqual(self.api.session.headers["x-app-version"], APP_VERSION)
+
+    def test_login_maps_authentication_without_id_key(self):
+        body = {
+            "authentication": {
+                "user": {
+                    "userId": "user-id",
+                    "personId": "person-id",
+                    "displayName": "Ada Lovelace",
+                },
+                "selectedFarm": {
+                    "farmId": "farm-id",
+                    "alias": "Stable",
+                    "facilities": [{"facilityId": "facility-id", "name": "Paddock Führanlage Vorne"}],
+                },
+                "availableHorses": {
+                    "own": [{"horseId": "horse-id", "name": "Frida"}],
+                    "shared": [],
+                },
+            }
+        }
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        response.json = Mock(return_value=body)
+        self.api.user_data = None
+
+        # login() replaces its Session, so the mock has to sit on the class.
+        with patch.object(requests.Session, "post", return_value=response) as post:
+            self.api.login()
+            self.assertEqual(post.call_count, 1)
+
+        self.assertEqual(self.api.user_data["id"], "user-id")
+        self.assertEqual(self.api.user_data["personId"], "person-id")
+        self.assertEqual(self.api.user_data["farm"]["id"], "farm-id")
+        self.assertEqual(self.api.get_facilities()[0]["name"], "Paddock Führanlage Vorne")
+        self.assertEqual(self.api.get_horses()[0]["name"], "Frida")
+
+        self.api.session.post = Mock()
+        self.respond(status=204)
+        result = self.api.book_facility(
+            "facility-id", "horse-id", self.start, self.end,
+            activity_id="activity-id", check_availability=False,
+        )
+        self.assertEqual(result, {"success": True})
+        self.assert_payload("/api/facility-reservations/reserve-facility-command", {
+            "facilityId": "facility-id",
+            "facilityReservationActivityId": "activity-id",
+            "horseId": "horse-id",
+            "momentRange": {"start": self.start, "end": self.end},
+            "comment": None,
+            "isTrialRun": False,
+            **self.identity,
+        })
+
+    def test_legacy_login_still_reads_user_id(self):
+        body = {
+            "user": {
+                "id": "user-id",
+                "name": {"firstName": "Ada", "lastName": "Lovelace"},
+                "farm": {"id": "farm-id", "name": "Stable", "facilities": []},
+            },
+            "person": {"id": "person-id"},
+        }
+        user = self.api._user_from_login(body)
+        self.assertEqual(user["id"], "user-id")
+        self.assertEqual(user["personId"], "person-id")
+        self.assertEqual(user["farm"]["id"], "farm-id")
+        self.assertEqual(user["name"]["firstName"], "Ada")
+
+    def test_booking_accepts_user_id_and_farm_id_without_id_key(self):
+        self.api.user_data = {
+            "userId": "user-id",
+            "personId": "person-id",
+            "farm": {"farmId": "farm-id"},
+        }
+        self.respond(status=204)
+        result = self.api.book_facility(
+            "facility-id", "horse-id", self.start, self.end,
+            activity_id="activity-id", check_availability=False,
+        )
+        self.assertTrue(result["success"])
+        sent = self.api.session.post.call_args.kwargs["json"]
+        self.assertEqual(sent["userId"], "user-id")
+        self.assertEqual(sent["personId"], "person-id")
+        self.assertEqual(sent["farmId"], "farm-id")
+        self.assertNotIn("id", sent)
+
+    def test_availability_reads_moment_range(self):
+        self.respond([{
+            "id": "reservation-id",
+            "type": "FACILITY_RESERVATION",
+            "horseName": "Frida",
+            "momentRange": {
+                "start": "2026-10-18T11:00:00.000Z",
+                "end": "2026-10-18T12:00:00.000Z",
+            },
+        }])
+        result = self.api.book_facility(
+            "facility-id", "horse-id", self.start, self.end, activity_id="activity-id",
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["conflicts"], ["Already booked by 'Frida'"])
 
 
 if __name__ == "__main__":
